@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Flap — a Vibe-Sensor game</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='15' cy='16' r='10' fill='%23F5C64F'/%3E%3Cpath d='M23 14l7 2-7 3z' fill='%23E2603C'/%3E%3Ccircle cx='19' cy='13' r='2.6' fill='%23fff'/%3E%3Ccircle cx='20' cy='13' r='1.2' fill='%231B2E38'/%3E%3C/svg%3E">
+<style>
+  :root { color-scheme: light; }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: #0E1D24; }
+  body {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+
+  /* A thin strip of truth: which room, what is driving the bird. */
+  .hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+    padding: 9px 14px calc(9px + env(safe-area-inset-top, 0px));
+    font-size: 11px; letter-spacing: .06em; text-transform: uppercase;
+    color: rgba(255,255,255,.82); background: linear-gradient(rgba(14,29,36,.42), rgba(14,29,36,0));
+    pointer-events: none;
+  }
+  .hud b { color: #fff; font-weight: 600; }
+  .pip { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #C0CDD2; }
+  .dot.on { background: #57C08A; box-shadow: 0 0 0 3px rgba(87,192,138,.28); }
+  .dot.off { background: #E2603C; }
+  .grow { flex: 1; }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+
+<div class="hud">
+  <span class="pip"><span class="dot" id="dot"></span><span id="state">connecting</span></span>
+  <span>room <b id="roomTag">????</b></span>
+  <span class="grow"></span>
+  <span id="binding">—</span>
+</div>
+
+<script src="/sensor-client.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------ room */
+
+  var room = (new URLSearchParams(location.search).get('room') || '').toUpperCase();
+  document.getElementById('roomTag').textContent = room || '????';
+  Sensor.connect({ room: room });
+
+  /* --------------------------------------------------------- the flap input
+     The game does not know or care which sensor a flap came from — that is the
+     whole point of the studio. It asks the room's config for something that
+     can produce a discrete "now" and uses whatever it finds, preferring an
+     action the student actually called `flap`. */
+
+  function named(kind) {
+    return (((Sensor.config || {}).actions) || [])
+      .filter(function (a) { return a.kind === kind; })
+      .map(function (a) { return a.name; });
+  }
+
+  function flapSource() {
+    var ev = named('event');
+    if (ev.length) {
+      var wanted = ev.filter(function (n) { return /flap|jump|tap|hop|fly|wing|beat/i.test(n); });
+      return { kind: 'event', name: wanted[0] || ev[0] };
+    }
+    var sw = named('switch');
+    if (sw.length) return { kind: 'switch', name: sw[0] };
+    var rg = named('range');
+    if (rg.length) return { kind: 'range', name: rg[0] };
+    return null;
+  }
+
+  var swPrev = false, rgPrev = false, tapped = false;
+
+  // Tapping the screen and the space bar always work, so a half-set-up room
+  // is still playable and a broken game is easy to tell from a broken link.
+  addEventListener('pointerdown', function () { tapped = true; });
+  addEventListener('keydown', function (e) {
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.key === 'w') { tapped = true; e.preventDefault(); }
+  });
+
+  function wantsFlap(src) {
+    var hit = tapped; tapped = false;
+    // While the built-in keyboard stand-in is driving, ignore the sensor path:
+    // otherwise the space bar counts twice, once here and once as a trigger.
+    if (!src || Sensor.usingKeyboard) return hit;
+    if (src.kind === 'event') return Sensor.fired(src.name) || hit;
+    if (src.kind === 'switch') {
+      var on = !!Sensor.actions[src.name];
+      var rise = on && !swPrev; swPrev = on;
+      return rise || hit;
+    }
+    var v = Sensor.actions[src.name] || 0;         // a range flicked past halfway
+    var over = v > 45 || (rgPrev && v > 20);       // hysteresis, so a shaky hand is one flap
+    var rise2 = (v > 45) && !rgPrev; rgPrev = over;
+    return rise2 || hit;
+  }
+
+  /* ----------------------------------------------------------------- canvas */
+
+  var c = document.getElementById('c'), ctx = c.getContext('2d');
+  var W = 0, H = 0, S = 1;
+
+  function fit() {
+    var dpr = Math.min(2, devicePixelRatio || 1);
+    W = innerWidth; H = innerHeight;
+    c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    S = Math.max(0.55, Math.min(1.6, H / 640));   // one scale for every number below
+  }
+  addEventListener('resize', fit);
+  fit();
+
+  /* ------------------------------------------------------------------ world */
+
+  /* Tuned so one flap climbs a little over a third of the gap: enough that a
+     late flap still saves you, not so much that the bird pings off the top. */
+  var GRAV = 1500, LIFT = -470, SPEED = 190;
+  var GAP = 188, PIPE_W = 74, EVERY = 1.8, GROUND = 92, R = 16;
+
+  var bird, pipes, score, best = 0, spawn, shake, flash, state, deadFor, puffs;
+
+  function reset(soft) {
+    bird = { y: H * 0.42, v: 0, a: 0, wing: 0 };
+    pipes = []; puffs = [];
+    score = 0; spawn = 0.7; shake = 0; flash = 0; deadFor = 0;
+    state = soft ? 'ready' : 'ready';
+  }
+
+  function addPipe() {
+    var g = GAP * S;
+    var margin = 70 * S;
+    var floor = H - GROUND * S;
+    var top = margin + Math.random() * Math.max(20 * S, (floor - margin * 2 - g));
+    pipes.push({ x: W + PIPE_W * S, top: top, gap: g, passed: false });
+  }
+
+  function die() {
+    if (state !== 'play') return;
+    state = 'dead'; deadFor = 0; shake = 1; flash = 1;
+    if (score > best) best = score;
+    for (var i = 0; i < 14; i++) {
+      puffs.push({
+        x: W * 0.28, y: bird.y,
+        vx: (Math.random() - 0.5) * 260 * S,
+        vy: (Math.random() - 0.9) * 260 * S,
+        r: (3 + Math.random() * 5) * S, a: 1
+      });
+    }
+  }
+
+  function step(dt) {
+    var src = flapSource();
+    var flap = wantsFlap(src);
+
+    if (state === 'ready') {
+      bird.y = H * 0.42 + Math.sin(performance.now() / 320) * 9 * S;
+      if (flap) { state = 'play'; bird.v = LIFT * S; bird.wing = 1; }
+      return;
+    }
+
+    if (state === 'dead') {
+      deadFor += dt;
+      bird.v += GRAV * S * dt;
+      bird.y = Math.min(H - GROUND * S - R * S, bird.y + bird.v * dt);
+      bird.a = Math.min(1.5, bird.a + 5 * dt);
+      puffs.forEach(function (p) { p.vy += 900 * S * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.a -= dt * 1.5; });
+      puffs = puffs.filter(function (p) { return p.a > 0; });
+      // A short lockout, so the flap that killed you does not restart the game.
+      if (flap && deadFor > 0.7) reset();
+      return;
+    }
+
+    if (flap) { bird.v = LIFT * S; bird.wing = 1; }
+    bird.wing = Math.max(0, bird.wing - dt * 4);
+    bird.v += GRAV * S * dt;
+    bird.y += bird.v * dt;
+    bird.a += (Math.max(-0.5, Math.min(1.4, bird.v / (620 * S))) - bird.a) * Math.min(1, dt * 9);
+
+    if (bird.y < 12 * S) { bird.y = 12 * S; bird.v = 0; }        // ceiling nudges, does not kill
+    if (bird.y > H - GROUND * S - R * S) { bird.y = H - GROUND * S - R * S; return die(); }
+
+    spawn -= dt;
+    if (spawn <= 0) { spawn = EVERY; addPipe(); }
+
+    var bx = W * 0.28, r = R * S;
+    pipes.forEach(function (p) {
+      p.x -= SPEED * S * dt;
+      var w = PIPE_W * S;
+      if (!p.passed && p.x + w < bx - r) { p.passed = true; score++; }
+      // Circle against two rectangles, shrunk a little so near-misses feel fair.
+      if (bx + r * 0.86 > p.x && bx - r * 0.86 < p.x + w) {
+        if (bird.y - r * 0.86 < p.top || bird.y + r * 0.86 > p.top + p.gap) die();
+      }
+    });
+    pipes = pipes.filter(function (p) { return p.x > -PIPE_W * S - 4; });
+  }
+
+  /* ------------------------------------------------------------------ paint */
+
+  var sky = null, skyH = 0;
+  function skyGrad() {
+    if (sky && skyH === H) return sky;
+    sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#2F6FA8');
+    sky.addColorStop(0.45, '#69A7CE');
+    sky.addColorStop(1, '#BFE0EE');
+    skyH = H;
+    return sky;
+  }
+
+  /* Two ranges of hills and a drift of clouds, each moving slower than the
+     pipes, so the world has some depth without another image to load. */
+  function backdrop(t) {
+    var base = H - GROUND * S;
+
+    var span = 300 * S, cloudY = H * 0.2, cOff = (t * 11) % span;
+    ctx.fillStyle = 'rgba(255,255,255,.30)';
+    for (var x = -cOff - span; x < W + span; x += span) {
+      var cy = cloudY + Math.sin(x * 0.01) * 40 * S;
+      ctx.beginPath();
+      ctx.arc(x, cy, 26 * S, 0, 7);
+      ctx.arc(x + 30 * S, cy - 12 * S, 34 * S, 0, 7);
+      ctx.arc(x + 66 * S, cy + 2 * S, 24 * S, 0, 7);
+      ctx.fill();
+    }
+
+    for (var k = 0; k < 2; k++) {
+      var speed = 16 + k * 26, h = (92 - k * 34) * S, off = (t * speed) % (260 * S);
+      ctx.fillStyle = k ? 'rgba(255,255,255,.30)' : 'rgba(255,255,255,.18)';
+      ctx.beginPath();
+      ctx.moveTo(-off - 260 * S, base);
+      for (var hx = -off - 260 * S; hx < W + 300 * S; hx += 130 * S) {
+        ctx.quadraticCurveTo(hx + 65 * S, base - h, hx + 130 * S, base);
+      }
+      ctx.lineTo(W + 320 * S, base); ctx.lineTo(-off - 260 * S, base);
+      ctx.fill();
+    }
+  }
+
+  function pipe(p) {
+    var w = PIPE_W * S, lip = 15 * S, lipW = w + 10 * S, base = H - GROUND * S;
+
+    function body(x, y, ww, hh) {
+      var g = ctx.createLinearGradient(x, 0, x + ww, 0);
+      g.addColorStop(0, '#3F8C55'); g.addColorStop(0.32, '#6FBE7F');
+      g.addColorStop(0.62, '#4FA163'); g.addColorStop(1, '#2E6B41');
+      ctx.fillStyle = g; ctx.fillRect(x, y, ww, hh);
+      ctx.strokeStyle = 'rgba(24,58,36,.55)'; ctx.lineWidth = Math.max(1, 1.4 * S);
+      ctx.strokeRect(x + 0.5, y + 0.5, ww - 1, hh - 1);
+    }
+
+    body(p.x, 0, w, p.top - lip);
+    body(p.x - 5 * S, p.top - lip, lipW, lip);
+    body(p.x, p.top + p.gap + lip, w, base - (p.top + p.gap + lip));
+    body(p.x - 5 * S, p.top + p.gap, lipW, lip);
+  }
+
+  function ground(t) {
+    var y = H - GROUND * S;
+    ctx.fillStyle = '#DCCB97'; ctx.fillRect(0, y, W, H - y);
+    ctx.fillStyle = '#C6B27B'; ctx.fillRect(0, y, W, 7 * S);
+    ctx.fillStyle = 'rgba(150,131,88,.5)';
+    var step = 34 * S, off = (t * SPEED * S) % step;
+    for (var x = -off; x < W; x += step) ctx.fillRect(x, y + 7 * S, step * 0.5, 11 * S);
+    ctx.fillStyle = '#B9A46E'; ctx.fillRect(0, y + 22 * S, W, Math.max(0, H - y - 22 * S));
+  }
+
+  function drawBird() {
+    var x = W * 0.28, r = R * S;
+    var edge = 'rgba(122,86,26,.75)', pen = Math.max(1, 1.5 * S);
+
+    ctx.save();
+    ctx.translate(x, bird.y); ctx.rotate(bird.a);
+    ctx.lineWidth = pen; ctx.strokeStyle = edge;
+
+    // Tail, drawn first so the body sits on top of its root.
+    ctx.fillStyle = '#E7A93A';
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.7, -r * 0.1);
+    ctx.lineTo(-r * 1.45, -r * 0.5);
+    ctx.lineTo(-r * 1.3, r * 0.42);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+
+    ctx.fillStyle = '#F5C64F';
+    ctx.beginPath(); ctx.ellipse(0, 0, r * 1.12, r * 0.94, 0, 0, 7); ctx.fill(); ctx.stroke();
+
+    ctx.fillStyle = '#FBE49B';                       // pale underside
+    ctx.beginPath(); ctx.ellipse(r * 0.12, r * 0.4, r * 0.72, r * 0.4, 0, 0, 7); ctx.fill();
+
+    // The wing beats down on a flap and settles back up.
+    var lift = -0.55 + bird.wing * 1.5;
+    ctx.save();
+    ctx.translate(-r * 0.28, r * 0.16); ctx.rotate(lift);
+    ctx.fillStyle = '#FFF7DE';
+    ctx.beginPath(); ctx.ellipse(-r * 0.2, 0, r * 0.54, r * 0.27, 0, 0, 7); ctx.fill();
+    ctx.lineWidth = pen * 0.85; ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = '#E2603C';                       // beak
+    ctx.beginPath();
+    ctx.moveTo(r * 0.86, -r * 0.16);
+    ctx.lineTo(r * 1.62, r * 0.06);
+    ctx.lineTo(r * 0.86, r * 0.3);
+    ctx.closePath(); ctx.fill(); ctx.lineWidth = pen; ctx.stroke();
+
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(r * 0.46, -r * 0.36, r * 0.31, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#1B2E38';
+    ctx.beginPath(); ctx.arc(r * 0.57, -r * 0.36, r * 0.14, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+
+  function centred(text, y, size, weight) {
+    ctx.font = (weight || 700) + ' ' + size + 'px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineWidth = Math.max(3, size * 0.16); ctx.strokeStyle = 'rgba(14,29,36,.55)';
+    ctx.lineJoin = 'round'; ctx.strokeText(text, W / 2, y);
+    ctx.fillStyle = '#fff'; ctx.fillText(text, W / 2, y);
+  }
+
+  function paint(t) {
+    ctx.save();
+    if (shake > 0.01) {
+      ctx.translate((Math.random() - 0.5) * 16 * S * shake, (Math.random() - 0.5) * 16 * S * shake);
+    }
+
+    ctx.fillStyle = skyGrad(); ctx.fillRect(-30, -30, W + 60, H + 60);
+    if (state !== 'dead') deadStamp = t;    // the world stops the moment you do
+    backdrop(deadStamp);
+    pipes.forEach(pipe);
+    ground(deadStamp);
+    drawBird();
+
+    puffs.forEach(function (p) {
+      ctx.globalAlpha = Math.max(0, p.a) * 0.8;
+      ctx.fillStyle = '#FFF0C4';
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+
+    if (state === 'play') centred(String(score), H * 0.16, 58 * S);
+
+    if (state === 'ready') {
+      centred('FLAP', H * 0.30, 62 * S);
+      centred(readyLine(), H * 0.30 + 52 * S, 15 * S, 400);
+      if (best) centred('best ' + best, H * 0.30 + 78 * S, 13 * S, 400);
+    }
+
+    if (state === 'dead') {
+      ctx.fillStyle = 'rgba(14,29,36,' + (0.34 + 0.24 * Math.min(1, deadFor)) + ')';
+      ctx.fillRect(0, 0, W, H);
+      centred(String(score), H * 0.34, 76 * S);
+      centred(score >= best && score > 0 ? 'new best' : 'best ' + best, H * 0.34 + 62 * S, 15 * S, 400);
+      if (deadFor > 0.7) centred('flap to try again', H * 0.34 + 96 * S, 14 * S, 400);
+    }
+
+    if (flash > 0.01) {
+      ctx.fillStyle = 'rgba(255,255,255,' + flash * 0.75 + ')';
+      ctx.fillRect(0, 0, W, H);
+    }
+    ctx.restore();
+  }
+
+  var deadStamp = 0;
+
+  function readyLine() {
+    var src = flapSource();
+    if (Sensor.connected && src) return 'flap with  ' + src.name;
+    if (Sensor.usingKeyboard) return 'space bar to flap';
+    return 'tap, or press space';
+  }
+
+  /* ------------------------------------------------------------------- loop */
+
+  var last = performance.now(), clock = 0;
+
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000); last = now; clock += dt;
+    shake = Math.max(0, shake - dt * 3);
+    flash = Math.max(0, flash - dt * 4);
+
+    step(dt);
+    paint(clock);
+
+    document.getElementById('dot').className =
+      'dot ' + (Sensor.connected ? 'on' : Sensor.usingKeyboard ? '' : 'off');
+    document.getElementById('state').textContent =
+      Sensor.connected ? 'phone linked' : Sensor.usingKeyboard ? 'keyboard' : 'no phone';
+    var src = flapSource();
+    document.getElementById('binding').textContent =
+      src ? src.name + ' → flap' : 'no action bound — add a trigger in the studio';
+
+    requestAnimationFrame(frame);
+  }
+
+  // A small window into the game for the browser console, handy when a control
+  // feels wrong and you need to know whether it is the game or the link.
+  window.FLAP = {
+    get state() { return state; }, get score() { return score; },
+    get best() { return best; }, get bird() { return bird; }, get pipes() { return pipes; }
+  };
+
+  reset();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
